@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { apiFetch } from '../api/client';
 
 export interface UserInfo {
   user_id: number;
@@ -16,13 +17,11 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const API_BASE_URL = 'http://localhost:4000/api/auth';
-
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserInfo | null>(null);
   const [token, setToken] = useState<string | null>(null);
 
-  // 앱 시작 시 localStorage에 저장된 로그인 정보 복원
+  // 앱 시작 시 저장된 로그인 정보 복원 및 서버 토큰 유효성 확인
   useEffect(() => {
     const savedToken = localStorage.getItem('catchcatch_token');
     const savedUser = localStorage.getItem('catchcatch_user');
@@ -30,6 +29,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         setToken(savedToken);
         setUser(JSON.parse(savedUser) as UserInfo);
+
+        // 백엔드 /api/auth/me로 토큰 만료 여부 확인
+        apiFetch<{ user: UserInfo }>('/auth/me')
+          .then((res) => {
+            setUser(res.user);
+            localStorage.setItem('catchcatch_user', JSON.stringify(res.user));
+          })
+          .catch(() => {
+            localStorage.removeItem('catchcatch_token');
+            localStorage.removeItem('catchcatch_user');
+            setToken(null);
+            setUser(null);
+          });
       } catch {
         localStorage.removeItem('catchcatch_token');
         localStorage.removeItem('catchcatch_user');
@@ -39,30 +51,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // 회원가입
   const signup = async (email: string, password: string, nickname: string): Promise<void> => {
-    const response = await fetch(`${API_BASE_URL}/signup`, {
+    await apiFetch('/auth/signup', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password, nickname }),
     });
-
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data.message || '회원가입에 실패했습니다.');
-    }
   };
 
   // 로그인
   const login = async (email: string, password: string): Promise<void> => {
-    const response = await fetch(`${API_BASE_URL}/login`, {
+    const data = await apiFetch<{ token: string; user: UserInfo }>('/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
     });
-
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data.message || '로그인에 실패했습니다.');
-    }
 
     localStorage.setItem('catchcatch_token', data.token);
     localStorage.setItem('catchcatch_user', JSON.stringify(data.user));

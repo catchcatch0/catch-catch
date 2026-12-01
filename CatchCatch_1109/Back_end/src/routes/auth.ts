@@ -7,6 +7,12 @@ import { authenticateToken, AuthRequest } from '../middleware/auth.js';
 
 const router = Router();
 
+// JWT 키는 환경변수에서만 읽는다 (없으면 서버 시작 차단)
+const secret = process.env.JWT_SECRET;
+if (!secret) {
+  throw new Error('JWT_SECRET 환경변수가 없습니다.');
+}
+
 interface UserRow extends RowDataPacket {
   user_id: number;
   email: string;
@@ -20,6 +26,18 @@ router.post('/signup', async (req: Request, res: Response): Promise<void> => {
 
   if (!email || !password || !nickname) {
     res.status(400).json({ message: '이메일, 비밀번호, 닉네임을 모두 입력해주세요.' });
+    return;
+  }
+
+  // 이메일 형식 및 비밀번호 8자 이상 검사
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(email)) {
+    res.status(400).json({ message: '올바른 이메일 형식이 아닙니다.' });
+    return;
+  }
+
+  if (typeof password !== 'string' || password.length < 8) {
+    res.status(400).json({ message: '비밀번호는 8자 이상이어야 합니다.' });
     return;
   }
 
@@ -50,7 +68,18 @@ router.post('/signup', async (req: Request, res: Response): Promise<void> => {
         nickname,
       },
     });
-  } catch (error) {
+  } catch (error: unknown) {
+    // 동시 가입 요청 시 DB 중복 키 에러(ER_DUP_ENTRY) 409 처리
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: string }).code === 'ER_DUP_ENTRY'
+    ) {
+      res.status(409).json({ message: '이미 가입된 이메일입니다.' });
+      return;
+    }
+
     console.error('회원가입 에러:', error);
     res.status(500).json({ message: '서버 오류가 발생했습니다.' });
   }
@@ -85,7 +114,6 @@ router.post('/login', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const secret = process.env.JWT_SECRET || 'catchcatch_jwt_secret_key_2026';
     const token = jwt.sign(
       { user_id: user.user_id, email: user.email, nickname: user.nickname },
       secret,

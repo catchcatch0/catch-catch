@@ -1,6 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
+// JWT 키는 환경변수에서만 읽는다 (없으면 서버 시작 차단)
+const secret = process.env.JWT_SECRET;
+if (!secret) {
+  throw new Error('JWT_SECRET 환경변수가 없습니다.');
+}
+
 export interface JwtUserPayload {
   user_id: number;
   email: string;
@@ -23,8 +29,6 @@ export const authenticateToken = (
     res.status(401).json({ message: '로그인이 필요합니다. (토큰 없음)' });
     return;
   }
-
-  const secret = process.env.JWT_SECRET || 'catchcatch_jwt_secret_key_2026';
 
   try {
     const decoded = jwt.verify(token, secret) as JwtUserPayload;
