@@ -5,9 +5,29 @@
 // API 호출은 src/api/client.ts 의 apiFetch 를 사용한다.
 import { FormEvent, useState } from "react";
 import { useAuth } from "../context/AuthContext";
+import { apiFetch, ApiError } from "../api/client";
 import Icon from "../components/Icon";
-import { formatPrice, sampleProducts } from "../types/product";
+import { formatPrice } from "../types/product";
 import type { ExternalSearchItem } from "../types/product";
+
+interface SearchResultItem extends ExternalSearchItem {
+  is_imported?: boolean;
+}
+
+interface ExternalSearchResponse {
+  query: string;
+  parsed?: {
+    keyword: string;
+    max_price: number | null;
+    category: string | null;
+  };
+  items: SearchResultItem[];
+}
+
+interface ImportProductResponse {
+  message: string;
+  alreadyExists?: boolean;
+}
 
 export default function SearchImport({
   onRequireLogin,
@@ -17,42 +37,95 @@ export default function SearchImport({
   const { user } = useAuth();
   const [keyword, setKeyword] = useState("");
   const [searchedQuery, setSearchedQuery] = useState("");
-  const [importedIds, setImportedIds] = useState<string[]>([]);
+  const [results, setResults] = useState<SearchResultItem[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [importingId, setImportingId] = useState<string | null>(null);
+  const [newlyImportedIds, setNewlyImportedIds] = useState<string[]>([]);
+  const [alreadyImportedIds, setAlreadyImportedIds] = useState<string[]>([]);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  // TODO(재윤): GET /api/external/search?q= 응답 데이터로 교체
-  const previewResults: ExternalSearchItem[] = searchedQuery
-    ? sampleProducts
-        .filter((p) =>
-          `${p.title} ${p.category} ${p.mall_name}`
-            .toLowerCase()
-            .includes(searchedQuery.toLowerCase()) ||
-          searchedQuery.split(/\s+/).some((w) => w && p.title.toLowerCase().includes(w.toLowerCase()))
-        )
-        .sort((a, b) => a.current_price - b.current_price)
-        .map((p) => ({
-          external_id: String(p.product_id),
-          title: p.title,
-          mall_name: p.mall_name,
-          price: p.current_price,
-          image_url: p.image_url,
-          product_url: p.product_url,
-        }))
-    : [];
+  const executeSearch = async (rawKeyword: string) => {
+    const trimmed = rawKeyword.trim();
+    if (!trimmed) return;
+
+    setSearchedQuery(trimmed);
+    setIsLoading(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
+      const data = await apiFetch<ExternalSearchResponse>(
+        `/external/search?q=${encodeURIComponent(trimmed)}`
+      );
+      const items = Array.isArray(data.items) ? data.items : [];
+      setResults(items);
+      setNewlyImportedIds([]);
+      setAlreadyImportedIds(
+        items.filter((item) => item.is_imported).map((item) => item.external_id)
+      );
+    } catch (err) {
+      setResults([]);
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : "검색 중 오류가 발생했습니다. 백엔드 서버 연결 상태를 확인해주세요."
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  };
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault();
-    if (!keyword.trim()) return;
-    setSearchedQuery(keyword.trim());
+    void executeSearch(keyword);
   };
 
-  const handleImport = (item: ExternalSearchItem) => {
+  const handleImport = async (item: SearchResultItem) => {
     if (!user) {
       onRequireLogin();
       return;
     }
-    // TODO(재윤): POST /api/products/import { q: searchedQuery, external_id: item.external_id } 호출
-    if (!importedIds.includes(item.external_id)) {
-      setImportedIds((prev) => [...prev, item.external_id]);
+    if (
+      importingId ||
+      newlyImportedIds.includes(item.external_id) ||
+      alreadyImportedIds.includes(item.external_id)
+    ) {
+      return;
+    }
+
+    setImportingId(item.external_id);
+    setStatusMessage(null);
+
+    try {
+      const res = await apiFetch<ImportProductResponse>("/products/import", {
+        method: "POST",
+        body: JSON.stringify({
+          q: searchedQuery,
+          external_id: item.external_id,
+          item,
+        }),
+      });
+      setNewlyImportedIds((prev) => [...prev, item.external_id]);
+      setStatusMessage(res.message || "추적 목록에 등록되었습니다.");
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        onRequireLogin();
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        setAlreadyImportedIds((prev) =>
+          prev.includes(item.external_id) ? prev : [...prev, item.external_id]
+        );
+        setStatusMessage(err.message);
+        alert(err.message);
+        return;
+      }
+      setStatusMessage(
+        err instanceof ApiError ? err.message : "상품 등록 중 오류가 발생했습니다."
+      );
+    } finally {
+      setImportingId(null);
     }
   };
 
@@ -66,7 +139,7 @@ export default function SearchImport({
           <h1>상품 검색·등록</h1>
           <p>DB에 없는 상품도 네이버 쇼핑에서 낮은 가격순으로 찾고, 바로 추적 목록에 등록할 수 있어요.</p>
         </div>
-        <b>{previewResults.length}개의 검색 결과</b>
+        <b>{results.length}개의 검색 결과</b>
       </div>
 
       <form className="external-search-box" onSubmit={handleSearch}>
@@ -76,8 +149,16 @@ export default function SearchImport({
           placeholder="찾고 싶은 상품이나 조건을 입력하세요 (예: 무선 가습기, 회색 목도리)"
           aria-label="네이버 쇼핑 검색어"
         />
-        <button type="submit">네이버 검색</button>
+        <button type="submit" disabled={isLoading}>
+          {isLoading ? "검색 중..." : "네이버 검색"}
+        </button>
       </form>
+
+      {statusMessage && (
+        <p style={{ marginBottom: "1rem", fontWeight: 600, color: "#d9480f" }}>
+          {statusMessage}
+        </p>
+      )}
 
       {!searchedQuery ? (
         <div className="empty">
@@ -91,7 +172,7 @@ export default function SearchImport({
                 key={chip}
                 onClick={() => {
                   setKeyword(chip);
-                  setSearchedQuery(chip);
+                  void executeSearch(chip);
                 }}
               >
                 {chip}
@@ -99,16 +180,36 @@ export default function SearchImport({
             ))}
           </div>
         </div>
-      ) : previewResults.length === 0 ? (
+      ) : isLoading ? (
+        <div className="empty">
+          <Icon name="search" size={38} />
+          <h2>&apos;{searchedQuery}&apos; 상품을 찾고 있어요...</h2>
+          <p>낮은 가격순으로 정렬해 결과를 불러오고 있습니다.</p>
+        </div>
+      ) : errorMessage ? (
+        <div className="empty">
+          <Icon name="search" size={38} />
+          <h2>검색 요청을 처리하지 못했어요</h2>
+          <p>{errorMessage}</p>
+        </div>
+      ) : results.length === 0 ? (
         <div className="empty">
           <Icon name="search" size={38} />
           <h2>&apos;{searchedQuery}&apos; 검색 결과가 없어요</h2>
-          <p>백엔드 `GET /api/external/search` 연동 후 네이버 쇼핑 API 실시간 결과가 이곳에 표시됩니다.</p>
+          <p>다른 검색어나 조건으로 다시 검색해보세요.</p>
         </div>
       ) : (
         <div className="product-grid wide">
-          {previewResults.map((item) => {
-            const isImported = importedIds.includes(item.external_id);
+          {results.map((item) => {
+            const isNewlyImported = newlyImportedIds.includes(item.external_id);
+            const isAlreadyImported = alreadyImportedIds.includes(item.external_id);
+            const isDisabled = isNewlyImported || isAlreadyImported || importingId === item.external_id;
+
+            let buttonLabel = "추적 등록";
+            if (isAlreadyImported) buttonLabel = "이미 등록됨";
+            else if (isNewlyImported) buttonLabel = "등록 완료";
+            else if (importingId === item.external_id) buttonLabel = "등록 중...";
+
             return (
               <article className="product-card" key={item.external_id}>
                 <div
@@ -132,9 +233,13 @@ export default function SearchImport({
                   >
                     판매 페이지 이동
                   </button>
-                  <button type="button" onClick={() => handleImport(item)}>
-                    <Icon name={isImported ? "check" : "plus"} size={14} />
-                    {isImported ? "등록 완료" : "추적 등록"}
+                  <button
+                    type="button"
+                    disabled={isDisabled}
+                    onClick={() => void handleImport(item)}
+                  >
+                    <Icon name={isNewlyImported || isAlreadyImported ? "check" : "plus"} size={14} />
+                    {buttonLabel}
                   </button>
                 </div>
               </article>
