@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useAuth } from "./context/AuthContext";
 import { apiFetch } from "./api/client";
 import { sampleProducts } from "./types/product";
@@ -59,6 +59,26 @@ export default function App() {
     },
   ]);
 
+  const syncNotifications = useCallback(async () => {
+    if (!isLoggedIn) {
+      setServerUnreadCount(0);
+      return;
+    }
+    try {
+      const res = await apiFetch<{
+        unread_count: number;
+        items?: CatchAlertItem[];
+      }>("/notifications");
+
+      setServerUnreadCount(res.unread_count ?? 0);
+      if (Array.isArray(res.items) && res.items.length > 0) {
+        setCatches(res.items);
+      }
+    } catch {
+      // 백엔드 미실행 또는 초기 상태일 경우 기존 상태 유지
+    }
+  }, [isLoggedIn]);
+
   useEffect(() => {
     if (!isLoggedIn) {
       setWishedIds([]);
@@ -70,10 +90,17 @@ export default function App() {
       .then((res) => setWishedIds(res.product_ids || []))
       .catch((err) => console.error("찜 목록 조회 실패:", err));
 
-    apiFetch<{ unread_count: number }>("/notifications")
-      .then((res) => setServerUnreadCount(res.unread_count ?? 0))
-      .catch(() => setServerUnreadCount(0));
-  }, [isLoggedIn]);
+    syncNotifications();
+
+    const handleFocus = () => syncNotifications();
+    window.addEventListener("focus", handleFocus);
+    const intervalId = window.setInterval(syncNotifications, 30_000);
+
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [isLoggedIn, syncNotifications]);
 
   const unreadCount = isLoggedIn ? serverUnreadCount : 0;
 
@@ -140,39 +167,69 @@ export default function App() {
     }
   };
 
-  const saveCatch = (product: Product, targetPrice: number) => {
-    // TODO(건웅): POST /api/catches 연동
-    setCatches((prev) => {
-      const existing = prev.find((c) => c.product_id === product.product_id);
-      if (existing) {
-        return prev.map((c) =>
-          c.product_id === product.product_id
-            ? { ...c, target_price: targetPrice, is_triggered: false, is_read: false }
-            : c
-        );
-      }
-      return [
-        {
-          alert_id: Date.now(),
+  const saveCatch = async (product: Product, targetPrice: number) => {
+    try {
+      const saved = await apiFetch<CatchAlertItem>("/catches", {
+        method: "POST",
+        body: JSON.stringify({
           product_id: product.product_id,
           target_price: targetPrice,
-          is_triggered: false,
-          is_read: false,
-          triggered_price: null,
-          triggered_at: null,
-          product,
-        },
-        ...prev,
-      ];
-    });
+        }),
+      });
+
+      setCatches((prev) => {
+        const nextItem: CatchAlertItem = {
+          ...saved,
+          product: saved.product ?? product,
+        };
+        const exists = prev.some((c) => c.product_id === product.product_id);
+        return exists
+          ? prev.map((c) => (c.product_id === product.product_id ? nextItem : c))
+          : [nextItem, ...prev];
+      });
+      syncNotifications();
+    } catch (err) {
+      console.error("목표가 저장 실패:", err);
+      setCatches((prev) => {
+        const existing = prev.find((c) => c.product_id === product.product_id);
+        if (existing) {
+          return prev.map((c) =>
+            c.product_id === product.product_id
+              ? { ...c, target_price: targetPrice, is_triggered: false, is_read: false }
+              : c
+          );
+        }
+        return [
+          {
+            alert_id: Date.now(),
+            product_id: product.product_id,
+            target_price: targetPrice,
+            is_triggered: false,
+            is_read: false,
+            triggered_price: null,
+            triggered_at: null,
+            product,
+          },
+          ...prev,
+        ];
+      });
+    }
   };
 
-  const deleteCatch = (productId: number) => {
-    // TODO(건웅): DELETE /api/catches/:productId 연동
+  const deleteCatch = async (productId: number) => {
+    try {
+      await apiFetch(`/catches/${productId}`, { method: "DELETE" });
+    } catch (err) {
+      console.error("목표가 삭제 실패:", err);
+    }
     setCatches((prev) => prev.filter((c) => c.product_id !== productId));
+    syncNotifications();
   };
 
   const markAlertRead = async (alertId: number) => {
+    const target = catches.find((c) => c.alert_id === alertId);
+    if (target?.is_read) return;
+
     try {
       await apiFetch(`/notifications/${alertId}/read`, { method: "PATCH" });
     } catch {
